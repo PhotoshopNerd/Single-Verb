@@ -17,7 +17,7 @@ juce_add_plugin(SingleVerb
     COMPANY_NAME "Redtails Audio Lab"
     PLUGIN_MANUFACTURER_CODE Rtal
     PLUGIN_CODE Sv01
-    FORMATS VST3 Standalone
+    FORMATS AU VST3 Standalone
     PRODUCT_NAME "Single-Verb"
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT TRUE
