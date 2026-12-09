@@ -84,6 +84,68 @@ private:
 };
 
 // =========================================================================
+// Pitch-Free Dual-Tap Crossfading Delay Reader
+// Eliminates Doppler pitch-shifting when sweeping Size or Pre-Delay by
+// keeping both read taps stationary during a raised-cosine crossfade.
+// =========================================================================
+class PitchFreeDelayTap {
+public:
+    void prepare(double sr, float fadeMs = 42.0f) noexcept {
+        fadeInc = 1.0f / std::max(1.0f, fadeMs * 0.001f * static_cast<float>(sr));
+        reset(2.0f);
+    }
+
+    void reset(float initialDelaySamp) noexcept {
+        const float d = std::max(2.0f, initialDelaySamp);
+        delayA = d;
+        delayB = d;
+        targetDelay = d;
+        fadePos = 0.0f;
+        fading = false;
+    }
+
+    inline void setTarget(float newTargetSamp) noexcept {
+        targetDelay = std::max(2.0f, newTargetSamp);
+    }
+
+    inline float read(const ModDelayLine& line, float modOffset = 0.0f) noexcept {
+        if (!fading) {
+            if (std::abs(targetDelay - delayA) > 0.5f) {
+                delayB = targetDelay;
+                fadePos = 0.0f;
+                fading = true;
+            } else {
+                return line.read(delayA + modOffset);
+            }
+        }
+
+        const float a = line.read(delayA + modOffset);
+        const float b = line.read(delayB + modOffset);
+
+        // Raised-cosine (Hann) crossfade: smooth amplitude, zero Doppler pitch shift
+        const float wB = 0.5f - 0.5f * std::cos(fadePos * juce::MathConstants<float>::pi);
+        const float wA = 1.0f - wB;
+        const float out = a * wA + b * wB;
+
+        fadePos += fadeInc;
+        if (fadePos >= 1.0f) {
+            delayA = delayB;
+            fadePos = 0.0f;
+            fading = false;
+        }
+        return out;
+    }
+
+private:
+    float delayA = 2.0f;
+    float delayB = 2.0f;
+    float targetDelay = 2.0f;
+    float fadePos = 0.0f;
+    float fadeInc = 0.0005f;
+    bool fading = false;
+};
+
+// =========================================================================
 // True Stereo 4-Stage Cascaded All-Pass Input Diffuser
 // =========================================================================
 class StereoInputDiffuser {
@@ -176,13 +238,19 @@ public:
             vnWeightR[ut] = vnSignR[t] * invSqrt8;
         }
 
+        static constexpr float baseMs[8] = { 29.7f, 37.1f, 41.3f, 43.7f, 53.1f, 59.3f, 67.7f, 73.9f };
         static constexpr float scatMs[8] = { 0.53f, 0.89f, 1.27f, 1.63f, 2.11f, 2.57f, 3.07f, 3.53f };
+        // Slightly staggered crossfade durations per line for seamless, pitch-free size morphing
+        static constexpr float fadeMs[8] = { 36.0f, 41.0f, 45.0f, 38.0f, 49.0f, 43.0f, 53.0f, 47.0f };
 
         for (int i = 0; i < 8; ++i) {
             const auto ui = static_cast<size_t>(i);
             delays[ui].prepare(static_cast<int>(sr * 0.30));
             scatDelays[ui].prepare(static_cast<int>(sr * 0.01));
+            baseDelaySamp[ui] = baseMs[i] * 0.001f * sampleRate;
             scatDelaySamp[ui] = scatMs[i] * 0.001f * sampleRate;
+            delayTaps[ui].prepare(sr, fadeMs[i]);
+            delayTaps[ui].reset(baseDelaySamp[ui] * targetScale);
 
             const float ph = static_cast<float>(i) * (juce::MathConstants<float>::twoPi / 8.0f);
             lfoSin[ui] = std::sin(ph);
@@ -197,8 +265,6 @@ public:
         }
 
         bassLpCoeff = 1.0f - std::exp(-juce::MathConstants<float>::twoPi * 250.0f / sampleRate);
-        // 65 ms smooth morph slew so sweeping Small & Bright -> Large & Dark is silky and warble-free
-        sizeSlewCoeff = 1.0f - std::exp(-1.0f / (0.065f * sampleRate));
         reset();
     }
 
@@ -210,10 +276,10 @@ public:
             const auto ui = static_cast<size_t>(i);
             delays[ui].reset();
             scatDelays[ui].reset();
+            delayTaps[ui].reset(baseDelaySamp[ui] * targetScale);
             lpState[ui] = 0.0f;
             bassState[ui] = 0.0f;
         }
-        smoothedScale = targetScale;
     }
 
     void updateBlock(const ReverbParams& p) noexcept {
@@ -223,8 +289,6 @@ public:
 
         const float diff = std::clamp(p.diffusion, 0.0f, 1.0f);
         targetScale = modeScale[std::clamp(p.subMode, 0, 3)] * std::clamp(p.size, 0.4f, 2.0f);
-        if (smoothedScale <= 0.01f)
-            smoothedScale = targetScale;
 
         inDiff.setDiffusion(diff, 0.12f, 0.68f, 0.56f);
 
@@ -255,6 +319,7 @@ public:
         for (int i = 0; i < 8; ++i) {
             const auto ui = static_cast<size_t>(i);
             baseDelaySamp[ui] = baseMs[i] * 0.001f * sampleRate;
+            delayTaps[ui].setTarget(baseDelaySamp[ui] * targetScale);
 
             const float totalSec = (baseMs[i] * targetScale + scatMs[i]) * 0.001f;
             const float gMid = std::clamp(std::pow(10.0f, -3.0f * totalSec / safeDecay), 0.1f, 0.992f);
@@ -313,8 +378,6 @@ public:
         const float feedL = diffL * vnDryGain + vnL * vnWetGain;
         const float feedR = diffR * vnDryGain + vnR * vnWetGain;
 
-        smoothedScale += sizeSlewCoeff * (targetScale - smoothedScale);
-
         float x[8];
         for (int i = 0; i < 8; ++i) {
             const auto ui = static_cast<size_t>(i);
@@ -323,8 +386,8 @@ public:
             lfoSin[ui] = newSin;
             lfoCos[ui] = newCos;
 
-            const float dSamp = baseDelaySamp[ui] * smoothedScale + newSin * modSamp;
-            float tap = delays[ui].read(dSamp);
+            // Pitch-free dual-tap crossfading read (zero Doppler shift on Size sweep)
+            float tap = delayTaps[ui].read(delays[ui], newSin * modSamp);
 
             lpState[ui] = tap * oneMinusDamp + lpState[ui] * dampCoeff;
             tap -= hiAlpha[ui] * (tap - lpState[ui]);
@@ -417,6 +480,7 @@ private:
     float vnDryGain = 0.7f, vnWetGain = 0.7f;
 
     std::array<ModDelayLine, 8> delays;
+    std::array<PitchFreeDelayTap, 8> delayTaps;
     std::array<ModDelayLine, 8> scatDelays;
     std::array<float, 8> scatDelaySamp{};
     std::array<float, 8> baseDelaySamp{};
@@ -436,8 +500,6 @@ private:
     std::array<float, 4> rotCosInc{};
 
     float targetScale = 0.85f;
-    float smoothedScale = 0.85f;
-    float sizeSlewCoeff = 0.001f;
     float dampCoeff = 0.5f, oneMinusDamp = 0.5f;
     float bassLpCoeff = 0.03f;
     float modSamp = 0.0f;

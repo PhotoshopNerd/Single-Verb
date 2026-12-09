@@ -85,9 +85,9 @@ private:
 
     VisualizerFIFO visualizerFIFO;
     ModDelayLine preDelayL, preDelayR;
+    PitchFreeDelayTap preDelayTapL, preDelayTapR;
     FDN8Engine fdnEngine;
 
-    juce::SmoothedValue<float> smoothPreDelay;
     juce::SmoothedValue<float> smoothMix;
 
     // Pick-up / Catch state for the 10 individual parameters inside the drawer

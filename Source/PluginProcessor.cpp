@@ -168,12 +168,16 @@ void SingleVerbAudioProcessor::prepareToPlay(double sampleRate, int) {
     currentSampleRate = sampleRate;
     preDelayL.prepare(static_cast<int>(sampleRate * 0.30));
     preDelayR.prepare(static_cast<int>(sampleRate * 0.30));
+
+    const float initPreSamp = apvts.getRawParameterValue("preDelay")->load() * 0.001f * static_cast<float>(sampleRate);
+    preDelayTapL.prepare(sampleRate, 35.0f);
+    preDelayTapR.prepare(sampleRate, 35.0f);
+    preDelayTapL.reset(initPreSamp);
+    preDelayTapR.reset(initPreSamp);
+
     fdnEngine.prepare(sampleRate);
 
-    smoothPreDelay.reset(sampleRate, 0.045);
     smoothMix.reset(sampleRate, 0.020);
-
-    smoothPreDelay.setCurrentAndTargetValue(apvts.getRawParameterValue("preDelay")->load() * 0.001f * static_cast<float>(sampleRate));
     smoothMix.setCurrentAndTargetValue(apvts.getRawParameterValue("mix")->load());
 
     hpL = hpR = lpL = lpR = 0.0f;
@@ -241,7 +245,10 @@ void SingleVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, ju
     const float highCut = apvts.getRawParameterValue("highCut")->load();
     const float srF     = static_cast<float>(currentSampleRate);
 
-    smoothPreDelay.setTargetValue(p.preDelay * 0.001f * srF);
+    const float targetPreSamp = p.preDelay * 0.001f * srF;
+    preDelayTapL.setTarget(targetPreSamp);
+    preDelayTapR.setTarget(targetPreSamp);
+
     smoothMix.setTargetValue(apvts.getRawParameterValue("mix")->load());
 
     const float hpCoeff    = 1.0f - std::exp(-juce::MathConstants<float>::twoPi * lowCut / srF);
@@ -256,11 +263,10 @@ void SingleVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, ju
         const float dryL = chL[i];
         const float dryR = (numIn > 1) ? chR[i] : dryL;
 
-        const float preSamp = smoothPreDelay.getNextValue();
         preDelayL.push(dryL);
         preDelayR.push(dryR);
-        const float inL = (preSamp > 1.0f) ? preDelayL.read(preSamp) : dryL;
-        const float inR = (preSamp > 1.0f) ? preDelayR.read(preSamp) : dryR;
+        const float inL = preDelayTapL.read(preDelayL);
+        const float inR = preDelayTapR.read(preDelayR);
 
         float wetL = 0.0f, wetR = 0.0f;
         fdnEngine.processSample(inL, inR, wetL, wetR);
